@@ -3,7 +3,7 @@
 import Foundation
 
 enum MenuFailure: LocalizedError {
-    case access, format, changed, write, backup, location
+    case access, format, changed, write, backup, location, login
     var errorDescription: String? {
         switch self {
         case .access: "Menü ayarları okunamadı. Denetim Merkezi’nin Preferences klasörüne erişim verip tekrar dene."
@@ -12,6 +12,7 @@ enum MenuFailure: LocalizedError {
         case .write: "macOS tercihi kaydetmedi veya kayıt doğrulanamadı. Erişimi kontrol et."
         case .backup: "Önceki tercih güvenle kaydedilemedi veya okunamadı."
         case .location: "Yalnızca Denetim Merkezi’nin Preferences klasörünü seç."
+        case .login: "Simgeç giriş öğesi olarak kaydedilemedi."
         }
     }
 }
@@ -102,7 +103,7 @@ struct MenuPreference {
         return original
     }
 
-    static func apply() throws {
+    static func apply(automatic: Bool = false) throws {
         let before = try read()
         let old = before.entry?["isAllowed"] as? Bool
         if !canRestore {
@@ -115,7 +116,7 @@ struct MenuPreference {
         // when macOS has recreated it. Refresh only this item, once.
         if old == false {
             try commit(before,allowed:true)
-            Thread.sleep(forTimeInterval:1.5)
+            Thread.sleep(forTimeInterval:LoginTiming.refreshInterval(automatic:automatic))
             try commit(read(),allowed:false)
         } else {
             try commit(before,allowed:false)

@@ -7,7 +7,7 @@ struct Simgec: App {
     @NSApplicationDelegateAdaptor(Lifecycle.self) var delegate
     var body: some Scene {
         Window("Simgeç", id:"main") {
-            PreferencesView()
+            PreferencesView(model: delegate.model)
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -17,6 +17,7 @@ struct Simgec: App {
 
 @MainActor
 final class Lifecycle: NSObject, NSApplicationDelegate {
+    let model = Model()
     static var working = false
     private var pendingQuit = false
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication) -> Bool { true }
@@ -32,6 +33,10 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     static var finishAction: (() -> Void)?
     func applicationDidFinishLaunching(_ notification:Notification) {
         Self.finishAction = { [weak self] in self?.finish() }
+        model.start(atLogin: Login.launchedBySystem)
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshLogin()
     }
 }
 
@@ -44,7 +49,7 @@ final class FolderFilter: NSObject, NSOpenSavePanelDelegate {
 
 @MainActor
 struct PreferencesView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
     private let accent = Color(red:0.32,green:0.37,blue:0.86)
 
     var body: some View {
@@ -72,7 +77,33 @@ struct PreferencesView: View {
             }
             .padding(17)
             .background(.quaternary.opacity(0.55),in:RoundedRectangle(cornerRadius:16))
-            Text(model.message.isEmpty ? (model.restoreAvailable ? "Önceki tercihin kayıtlı. Simge geri gelirse yeniden uygulayabilir veya eski ayara dönebilirsin." : "İlk işlemde Denetim Merkezi’nin Preferences klasörü için izin istenir. Uygulama kapandığında arka planda çalışmaz.") : model.message)
+            VStack(alignment:.leading, spacing:6) {
+                Toggle(isOn:Binding(get:{ model.loginRequested },set:{ requested in
+                    if requested { model.loginConfirmation = true } else { model.turnOffLogin() }
+                })) {
+                    Label("Oturum açınca yeniden uygula", systemImage:"arrow.clockwise.circle")
+                        .font(.headline)
+                }
+                .toggleStyle(.switch)
+                .disabled(model.busy)
+                .alert("Her oturumda yeniden uygulansın mı?",isPresented:$model.loginConfirmation) {
+                    Button("Vazgeç",role:.cancel) {}
+                    Button("Şimdi ve her girişte uygula") { model.run(restore:false, enabling:true) }
+                } message: {
+                    Text("Simgeç giriş öğelerine eklenir. Her girişte yalnızca sistem denetimi simgesini bir kez gizlemeyi dener. Yeni uygulamalar için de bu uyarı görünmez. Diğer simgeler aynı kalır.")
+                }
+                if model.loginRequested && !model.serviceEnabled {
+                    Button("Giriş Öğeleri ayarlarını aç") { Login.showSettings() }
+                    Text("Otomatik uygulama etkin değil. Sistem Ayarları’nda Simgeç’e izin ver.")
+                        .foregroundStyle(.orange).font(.callout)
+                } else {
+                    Text("Simgeç oturum açıldığında menü çubuğu hazır olur olmaz tercihini uygular ve kapanır.")
+                        .foregroundStyle(.secondary).font(.callout)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+            }
+            Divider()
+            Text(model.message.isEmpty ? (model.restoreAvailable ? "Önceki tercihin kayıtlı. Geri al, girişte uygulamayı da kapatır." : "İlk işlemde Denetim Merkezi’nin Preferences klasörü için izin istenir.") : model.message)
                 .font(.callout).foregroundStyle(model.failure ? Color.red : Color.secondary)
                 .fixedSize(horizontal:false,vertical:true)
                 .frame(minHeight:40,alignment:.topLeading)
@@ -80,10 +111,16 @@ struct PreferencesView: View {
                 Button("Geri al",systemImage:"arrow.uturn.backward") { model.run(restore:true) }
                     .disabled(!model.restoreAvailable)
                 Spacer()
-                Button(model.restoreAvailable ? "Yeniden uygula" : "Simgeyi gizle",systemImage:"eye.slash") { model.consent = true }
+                if model.waitingForMenu {
+                    Button("Bu kez atla") { model.cancelLogin() }
+                }
+                Button(model.restoreAvailable ? "Yeniden uygula" : "Simgeyi gizle",systemImage:"eye.slash") {
+                    if model.waitingForMenu { model.cancelLogin() }
+                    model.consent = true
+                }
                     .buttonStyle(.borderedProminent).tint(accent)
             }
-            .controlSize(.large)
+            .controlSize(.regular)
             .disabled(model.busy)
         }
         .padding(.horizontal,25).padding(.top,26).padding(.bottom,23)
@@ -92,7 +129,7 @@ struct PreferencesView: View {
             Button("Vazgeç",role:.cancel) {}
             Button("Simgeyi gizle") { model.run(restore:false) }
         } message: {
-            Text("Bu değişiklik tüm uygulamalar için geçerlidir. Simgeç’i açıp Geri al ile önceki menü tercihini geri yükleyebilirsin.")
+            Text("Yalnızca sistem denetimi simgesi gizlenir. Diğer uygulamaların simgeleri yerinde kalır. Yeni uygulamaların denetim uyarısı da görünmez.")
         }
     }
 
@@ -105,7 +142,66 @@ final class Model: ObservableObject {
     @Published var failure = false
     @Published var message = ""
     @Published var consent = false
+    @Published var loginRequested = Login.optedIn
+    @Published var serviceEnabled = Login.enabled
+    @Published var loginConfirmation = false
+    @Published var waitingForMenu = false
     private var access: URL?
+    private var loginTask: Task<Void,Never>?
+
+    func refreshLogin() {
+        loginRequested = Login.optedIn
+        serviceEnabled = Login.enabled
+    }
+
+    func start(atLogin: Bool) {
+        guard Login.policy(atLogin:atLogin).shouldApply, loginTask == nil else { return }
+        // Common case: start immediately without scheduling a timer.
+        if Login.menuReady {
+            run(restore:false, automatic:true)
+            return
+        }
+        waitingForMenu = true
+        message = "Menü çubuğu hazırlanıyor…"
+        loginTask = Task {
+            let start = ContinuousClock.now
+            do {
+                try await LoginTiming.waitForMenu(
+                    ready: { Login.menuReady },
+                    elapsed: { start.duration(to: .now) },
+                    pause: { try await Task.sleep(for: $0) }
+                )
+            } catch { return }
+            waitingForMenu = false
+            loginTask = nil
+            guard Login.policy(atLogin:atLogin).shouldApply else {
+                message = "Girişte uygulama atlandı."
+                return
+            }
+            run(restore:false, automatic:true)
+        }
+    }
+
+    func cancelLogin() {
+        loginTask?.cancel()
+        loginTask = nil
+        waitingForMenu = false
+        message = "Bu oturumda otomatik işlem atlandı."
+    }
+
+    func turnOffLogin() {
+        cancelLogin()
+        failure = false
+        do {
+            try Login.disable()
+            message = "Otomatik uygulama kapatıldı. Mevcut menü tercihin değişmedi."
+        } catch {
+            failure = true
+            message = "Otomatik uygulama kapalı. Giriş öğesini Sistem Ayarları’ndan kaldırman gerekebilir."
+        }
+        refreshLogin()
+    }
+
     private func chooseFolder() throws -> URL? {
         let target = MenuPreference.folder.standardizedFileURL
         let panel = NSOpenPanel()
@@ -124,12 +220,18 @@ final class Model: ObservableObject {
         return url
     }
 
-    func run(restore:Bool) {
+    func run(restore: Bool, enabling: Bool = false, automatic: Bool = false) {
         guard !busy else { return }
+        if !automatic && waitingForMenu { cancelLogin() }
         failure = false
         do {
             if access == nil {
-                guard let folder = try chooseFolder() else {
+                let folder: URL
+                if automatic {
+                    folder = try Login.recalledFolder()
+                } else if let picked = try chooseFolder() {
+                    folder = picked
+                } else {
                     message = "İşlem iptal edildi. Menü ayarı değiştirilmedi."
                     return
                 }
@@ -137,31 +239,51 @@ final class Model: ObservableObject {
                 access = folder
             }
         } catch {
-            message = error.localizedDescription
+            message = automatic ? "Klasöre erişilemedi. Yeniden uygula ile klasörü tekrar seç." : error.localizedDescription
             failure = true
             return
         }
+        guard let folder = access else { return }
         busy = true
         Lifecycle.working = true
         message = "Menü tercihi kaydediliyor…"
         Task {
+            var closeAfterSuccess = false
             defer {
                 restoreAvailable = MenuPreference.canRestore
+                refreshLogin()
                 busy = false
                 Lifecycle.finishAction?()
+                if closeAfterSuccess { NSApp.terminate(nil) }
             }
             do {
                 try await Task.detached(priority:.userInitiated) {
-                    if restore { try MenuPreference.restore() } else { try MenuPreference.apply() }
+                    if restore { try MenuPreference.restore() } else { try MenuPreference.apply(automatic:automatic) }
                 }.value
-                message = restore
-                    ? "Önceki tercih geri yüklendi. Simgenin yenilenmesi için oturumu yeniden açman gerekebilir."
-                    : "Tercih kaydedildi. Ekrandaki sonuç kontrol edilmedi. Simge görünüyorsa Yeniden uygula’yı kullan."
             } catch {
                 failure = true
                 message = error.localizedDescription
                 access?.stopAccessingSecurityScopedResource()
                 access = nil
+                return
+            }
+            do {
+                if restore {
+                    try Login.disable()
+                    message = "Önceki tercih geri yüklendi. Simgenin yenilenmesi için oturumu yeniden açman gerekebilir."
+                } else if enabling {
+                    try Login.enable(folder:folder)
+                    message = Login.enabled ? "Tercih kaydedildi. Her oturum açılışında bir kez uygulanacak." : "Tercih kaydedildi. Otomatik uygulama için macOS onayı bekleniyor."
+                } else {
+                    if Login.optedIn && !automatic { try Login.remember(folder) }
+                    message = "Tercih kaydedildi. Ekrandaki sonuç kontrol edilmedi. Simge görünüyorsa Yeniden uygula’yı kullan."
+                    closeAfterSuccess = automatic
+                }
+            } catch {
+                failure = true
+                message = restore
+                    ? "Menü tercihi geri yüklendi. Giriş öğesini Sistem Ayarları’ndan kaldırman gerekebilir."
+                    : "Menü tercihi kaydedildi. Giriş ayarı kaydedilemedi. " + error.localizedDescription
             }
         }
     }
